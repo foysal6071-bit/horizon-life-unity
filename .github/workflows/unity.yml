@@ -1,0 +1,106 @@
+name: Unity APK from ZIP
+on:
+  push:
+  workflow_dispatch:
+concurrency:
+  group: unity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      has_zip: ${{ steps.c.outputs.has_zip }}
+      has_license: ${{ steps.c.outputs.has_license }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        env:
+          L: ${{ secrets.UNITY_LICENSE }}
+        run: |
+          if ls *.zip >/dev/null 2>&1; then echo has_zip=true >> $GITHUB_OUTPUT; else echo has_zip=false >> $GITHUB_OUTPUT; fi
+          if [ -n "$L" ]; then echo has_license=true >> $GITHUB_OUTPUT; else echo has_license=false >> $GITHUB_OUTPUT; fi
+
+  activation:
+    name: Get Unity activation file (only while UNITY_LICENSE is missing)
+    needs: check
+    if: needs.check.outputs.has_zip == 'true' && needs.check.outputs.has_license == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - id: alf
+        uses: game-ci/unity-request-activation-file@v2
+        with:
+          unityVersion: 2021.3.45f1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.alf.outputs.filePath }}
+          path: ${{ steps.alf.outputs.filePath }}
+
+  native:
+    name: Native plugin (libhdcore.so)
+    needs: check
+    if: needs.check.outputs.has_zip == 'true' && needs.check.outputs.has_license == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q "$(ls *.zip | head -1)" -d proj
+      - name: Build arm64-v8a + armeabi-v7a
+        run: |
+          set -e
+          P=$(ls -d proj/*/ | head -1)
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          for ABI in arm64-v8a armeabi-v7a; do
+            cmake -S "$P/NativePlugin" -B build/$ABI -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
+            cmake --build build/$ABI
+            mkdir -p out/$ABI && cp build/$ABI/libhdcore.so out/$ABI/
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-android
+          path: out
+
+  apk:
+    name: Unity APK
+    needs: [check, native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jlumbroso/free-disk-space@v1.2.0
+      - name: Unzip project
+        run: |
+          unzip -q "$(ls *.zip | head -1)" -d proj
+          echo "PROJ=$(ls -d proj/*/ | head -1)" >> $GITHUB_ENV
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-android
+          path: native-out
+      - name: Put the .so files into the Unity project
+        run: |
+          set -e
+          for ABI in arm64-v8a armeabi-v7a; do
+            mkdir -p "$PROJ/Assets/Plugins/Android/$ABI"
+            cp native-out/$ABI/libhdcore.so "$PROJ/Assets/Plugins/Android/$ABI/"
+          done
+          (cd "$PROJ" && sh NativePlugin/write_metas.sh)
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.PROJ }}Library
+          key: Library-Android-${{ hashFiles('*.zip') }}
+          restore-keys: Library-Android-
+      - uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ env.PROJ }}
+          targetPlatform: Android
+          androidExportType: androidPackage
+          buildMethod: HDBuild.Android
+          buildName: HorizonDrift
+          versioning: None
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HorizonDrift-apk
+          path: build
